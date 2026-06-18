@@ -3,7 +3,6 @@ import {
   getFirestore,
   collection,
   addDoc,
-  updateDoc,
   deleteDoc,
   doc,
   query,
@@ -33,15 +32,15 @@ function messagesRef(roomCode) {
 // ─── Firestore ────────────────────────────────────────────────────────────────
 
 export function subscribeToMessages(roomCode, onMessages) {
-  const q = query(messagesRef(roomCode), orderBy('timestamp', 'asc'), limit(100));
+  // clientTimestamp is a plain number so ordering works immediately on pending writes
+  const q = query(messagesRef(roomCode), orderBy('clientTimestamp', 'asc'), limit(100));
   return onSnapshot(q, (snapshot) => {
     const msgs = snapshot.docs.map((d) => {
       const data = d.data();
       return {
-        id: d.id,
-        senderId:  data.senderId,
-        timestamp: data.timestamp,
-        seenAt:    data.seenAt,
+        id:              d.id,
+        senderId:        data.senderId,
+        clientTimestamp: data.clientTimestamp,
         text:      data.text      ? decryptMessage(data.text,      roomCode) : null,
         mediaType: data.mediaType || null,
         mediaUrl:  data.mediaUrl  ? decryptMessage(data.mediaUrl,  roomCode) : null,
@@ -54,19 +53,14 @@ export function subscribeToMessages(roomCode, onMessages) {
 
 export async function sendMessage(roomCode, text, senderId, mediaInfo) {
   await addDoc(messagesRef(roomCode), {
-    text:      text              ? encryptMessage(text,              roomCode) : null,
+    text:            text           ? encryptMessage(text,           roomCode) : null,
     senderId,
-    timestamp: serverTimestamp(),
-    seenAt:    null,
-    mediaType: mediaInfo?.type   || null,
-    mediaUrl:  mediaInfo?.url    ? encryptMessage(mediaInfo.url,    roomCode) : null,
-    mediaPath: mediaInfo?.path   ? encryptMessage(mediaInfo.path,   roomCode) : null,
+    clientTimestamp: Date.now(),   // plain number — always present for immediate ordering
+    timestamp:       serverTimestamp(), // kept for server-side reference
+    mediaType: mediaInfo?.type  || null,
+    mediaUrl:  mediaInfo?.url   ? encryptMessage(mediaInfo.url,   roomCode) : null,
+    mediaPath: mediaInfo?.path  ? encryptMessage(mediaInfo.path,  roomCode) : null,
   });
-}
-
-export async function markMessageSeen(roomCode, messageId) {
-  const ref = doc(db, 'rooms', roomCode.toUpperCase(), 'messages', messageId);
-  await updateDoc(ref, { seenAt: Date.now() });
 }
 
 export async function deleteMessage(roomCode, messageId, mediaPath) {
@@ -75,23 +69,36 @@ export async function deleteMessage(roomCode, messageId, mediaPath) {
   await deleteDoc(ref);
 }
 
-// Clean up stale messages older than 24 h on room entry
-export async function purgeStaleMessages(roomCode) {
-  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-  const q = query(messagesRef(roomCode), orderBy('timestamp', 'asc'));
+// Wipe all messages when either user leaves — Snapchat-style ephemeral session
+export async function deleteAllMessages(roomCode) {
   const { getDocs } = await import('firebase/firestore');
-  const snap = await getDocs(q);
+  const snap = await getDocs(messagesRef(roomCode));
+  await Promise.all(
+    snap.docs.map((d) => {
+      const mp = d.data().mediaPath
+        ? decryptMessage(d.data().mediaPath, roomCode)
+        : null;
+      if (mp) deleteMedia(mp).catch(() => {});
+      return deleteDoc(d.ref);
+    }),
+  );
+}
+
+// Fallback: purge orphaned messages older than 1 h (handles crashes / force-close)
+export async function purgeStaleMessages(roomCode) {
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  const { getDocs } = await import('firebase/firestore');
+  const snap = await getDocs(messagesRef(roomCode));
   const deletes = snap.docs
     .filter((d) => {
-      const ts = d.data().timestamp;
-      return ts && ts.toMillis && ts.toMillis() < cutoff;
+      const ts = d.data().clientTimestamp;
+      return ts && ts < cutoff;
     })
     .map((d) => {
-      const data = d.data();
-      const mediaPath = data.mediaPath
-        ? decryptMessage(data.mediaPath, roomCode)
+      const mp = d.data().mediaPath
+        ? decryptMessage(d.data().mediaPath, roomCode)
         : null;
-      if (mediaPath) deleteMedia(mediaPath).catch(() => {});
+      if (mp) deleteMedia(mp).catch(() => {});
       return deleteDoc(d.ref);
     });
   await Promise.all(deletes);
