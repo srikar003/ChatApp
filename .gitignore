@@ -1,0 +1,10 @@
+node_modules/
+.gradle/
+android/app/build/
+android/build/
+android/app/debug.keystore
+android/app/release.keystore
+*.jks
+
+# Firebase — credentials, never commit
+firebaseConfig.js
