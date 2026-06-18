@@ -318,6 +318,10 @@ export default function ChatScreen({ route, navigation }) {
           returnKeyType="send"
           onSubmitEditing={handleSend}
           blurOnSubmit={false}
+          // Android multiline swallows Enter; this re-enables it as send
+          onKeyPress={({ nativeEvent }) => {
+            if (nativeEvent.key === 'Enter') handleSend();
+          }}
         />
         <TouchableOpacity
           onPress={handleSend}
