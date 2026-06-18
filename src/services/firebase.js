@@ -6,7 +6,6 @@ import {
   deleteDoc,
   doc,
   query,
-  orderBy,
   onSnapshot,
   serverTimestamp,
   limit,
@@ -32,35 +31,46 @@ function messagesRef(roomCode) {
 // ─── Firestore ────────────────────────────────────────────────────────────────
 
 export function subscribeToMessages(roomCode, onMessages) {
-  // clientTimestamp is a plain number so ordering works immediately on pending writes
-  const q = query(messagesRef(roomCode), orderBy('clientTimestamp', 'asc'), limit(100));
-  return onSnapshot(q, (snapshot) => {
-    const msgs = snapshot.docs.map((d) => {
-      const data = d.data();
-      return {
-        id:              d.id,
-        senderId:        data.senderId,
-        clientTimestamp: data.clientTimestamp,
-        text:      data.text      ? decryptMessage(data.text,      roomCode) : null,
-        mediaType: data.mediaType || null,
-        mediaUrl:  data.mediaUrl  ? decryptMessage(data.mediaUrl,  roomCode) : null,
-        mediaPath: data.mediaPath ? decryptMessage(data.mediaPath, roomCode) : null,
-      };
-    });
-    onMessages(msgs);
-  });
+  // No orderBy — avoids Firestore index requirement; sort client-side instead
+  const q = query(messagesRef(roomCode), limit(100));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const msgs = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id:              d.id,
+            senderId:        data.senderId,
+            clientTimestamp: data.clientTimestamp || 0,
+            text:      data.text      ? decryptMessage(data.text,      roomCode) : null,
+            mediaType: data.mediaType || null,
+            mediaUrl:  data.mediaUrl  ? decryptMessage(data.mediaUrl,  roomCode) : null,
+            mediaPath: data.mediaPath ? decryptMessage(data.mediaPath, roomCode) : null,
+          };
+        })
+        .sort((a, b) => a.clientTimestamp - b.clientTimestamp);
+      onMessages(msgs);
+    },
+    (err) => console.error('[firebase] onSnapshot error:', err),
+  );
 }
 
 export async function sendMessage(roomCode, text, senderId, mediaInfo) {
-  await addDoc(messagesRef(roomCode), {
-    text:            text           ? encryptMessage(text,           roomCode) : null,
-    senderId,
-    clientTimestamp: Date.now(),   // plain number — always present for immediate ordering
-    timestamp:       serverTimestamp(), // kept for server-side reference
-    mediaType: mediaInfo?.type  || null,
-    mediaUrl:  mediaInfo?.url   ? encryptMessage(mediaInfo.url,   roomCode) : null,
-    mediaPath: mediaInfo?.path  ? encryptMessage(mediaInfo.path,  roomCode) : null,
-  });
+  try {
+    await addDoc(messagesRef(roomCode), {
+      text:            text          ? encryptMessage(text,          roomCode) : null,
+      senderId,
+      clientTimestamp: Date.now(),
+      timestamp:       serverTimestamp(),
+      mediaType: mediaInfo?.type || null,
+      mediaUrl:  mediaInfo?.url  ? encryptMessage(mediaInfo.url,  roomCode) : null,
+      mediaPath: mediaInfo?.path ? encryptMessage(mediaInfo.path, roomCode) : null,
+    });
+  } catch (err) {
+    console.error('[firebase] sendMessage error:', err);
+    throw err;
+  }
 }
 
 export async function deleteMessage(roomCode, messageId, mediaPath) {
