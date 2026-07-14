@@ -37,6 +37,19 @@ export async function clearRoomCode() {
   await AsyncStorage.removeItem(KEYS.ROOM);
 }
 
+// Per-device "cleared before" timestamp — hides older messages locally only.
+// Keyed per room so clearing one room doesn't affect another.
+const clearedKey = (code) => `@cleared_at_${code.toUpperCase()}`;
+
+export async function getClearedAt(roomCode) {
+  const v = await AsyncStorage.getItem(clearedKey(roomCode));
+  return v ? Number(v) : 0;
+}
+
+export async function setClearedAt(roomCode, ts) {
+  await AsyncStorage.setItem(clearedKey(roomCode), String(ts));
+}
+
 // Stable random device ID generated once on first launch
 export async function getDeviceId() {
   let id = await AsyncStorage.getItem(KEYS.DEVICE_ID);

@@ -7,6 +7,7 @@ import {
   StatusBar,
   Vibration,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { hasPin, savePin, verifyPin } from '../utils/storage';
 import { getRoomCode } from '../utils/storage';
 
@@ -21,6 +22,8 @@ const ROWS = [
 const OPS = ['÷', '×', '−', '+'];
 
 export default function CalculatorScreen({ navigation }) {
+  const insets = useSafeAreaInsets();
+
   const [display, setDisplay]               = useState('0');
   const [prevValue, setPrevValue]           = useState(null);
   const [operator, setOperator]             = useState(null);
@@ -107,9 +110,7 @@ export default function CalculatorScreen({ navigation }) {
     const rawInput = display;
 
     if (setupMode) {
-      // First run: create PIN from calculator input
       if (!rawInput.match(/^\d{4,8}$/)) {
-        // Not a valid PIN pattern — just calculate
         normalEquals();
         return;
       }
@@ -127,7 +128,6 @@ export default function CalculatorScreen({ navigation }) {
           Vibration.vibrate(100);
           openChat();
         } else {
-          // Mismatch — restart setup
           setSetupStep(1);
           setSetupFirst('');
           setDisplay('E');
@@ -137,7 +137,6 @@ export default function CalculatorScreen({ navigation }) {
       }
     }
 
-    // Normal mode: check PIN
     const ok = await verifyPin(rawInput);
     if (ok) {
       Vibration.vibrate(50);
@@ -183,7 +182,6 @@ export default function CalculatorScreen({ navigation }) {
   const isFuncBtn = (btn) => ['AC', '±', '%', '⌫'].includes(btn);
   const isOpBtn   = (btn) => OPS.includes(btn) || btn === '=';
 
-  // ── setup mode hint (invisible to casual observer) ────────────────────────
   const getSubtitle = () => {
     if (!setupMode) return '';
     if (setupStep === 1) return 'Type your secret PIN, then =';
@@ -194,8 +192,8 @@ export default function CalculatorScreen({ navigation }) {
     <View style={s.root}>
       <StatusBar barStyle="light-content" backgroundColor="#000" />
 
-      {/* Display */}
-      <View style={s.display}>
+      {/* Display — respects status bar / notch */}
+      <View style={[s.display, { paddingTop: insets.top + 12 }]}>
         {setupMode ? (
           <Text style={s.hint}>{getSubtitle()}</Text>
         ) : null}
@@ -204,8 +202,8 @@ export default function CalculatorScreen({ navigation }) {
         </Text>
       </View>
 
-      {/* Buttons */}
-      <View style={s.pad}>
+      {/* Buttons — respects gesture nav bar */}
+      <View style={[s.pad, { paddingBottom: Math.max(insets.bottom + 12, 24) }]}>
         {ROWS.map((row, ri) => (
           <View key={ri} style={s.row}>
             {row.map((btn) => (
@@ -218,6 +216,8 @@ export default function CalculatorScreen({ navigation }) {
                   isFuncBtn(btn) && s.funcBtn,
                   isOpBtn(btn)   && s.opBtn,
                 ]}
+                accessibilityLabel={btn}
+                accessibilityRole="button"
               >
                 <Text style={[
                   s.btnLabel,
@@ -262,7 +262,6 @@ const s = StyleSheet.create({
   },
   pad: {
     paddingHorizontal: 12,
-    paddingBottom: 24,
   },
   row: {
     flexDirection: 'row',

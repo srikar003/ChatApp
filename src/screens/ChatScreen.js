@@ -13,20 +13,30 @@ import {
   ActivityIndicator,
   Alert,
   Linking,
+  Vibration,
+  Dimensions,
+  Modal,
+  Pressable,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
 import AudioRecorderPlayer from 'react-native-audio-recorder-player';
-import { getDeviceId, clearRoomCode } from '../utils/storage';
+import {
+  getDeviceId,
+  clearRoomCode,
+  getClearedAt,
+  setClearedAt as setClearedAtStorage,
+} from '../utils/storage';
 import {
   subscribeToMessages,
   sendMessage,
-  deleteAllMessages,
-  purgeStaleMessages,
   uploadMedia,
 } from '../services/firebase';
+import { C } from '../theme/colors';
 
 const audioRecorderPlayer = new AudioRecorderPlayer();
+const MAX_BUBBLE_WIDTH = Math.min(Dimensions.get('window').width * 0.75, 320);
+const MAX_RECORD_SECS = 60;
 
 // ─── AudioBubble ──────────────────────────────────────────────────────────────
 
@@ -56,7 +66,13 @@ function AudioBubble({ url, isOwn }) {
   }, [playing, url]);
 
   return (
-    <TouchableOpacity onPress={toggle} style={s.audioRow} activeOpacity={0.7}>
+    <TouchableOpacity
+      onPress={toggle}
+      style={s.audioRow}
+      activeOpacity={0.7}
+      accessibilityLabel={playing ? 'Pause voice message' : 'Play voice message'}
+      accessibilityRole="button"
+    >
       <Text style={[s.audioIcon, isOwn && s.audioIconOwn]}>
         {playing ? '⏸' : '▶'}
       </Text>
@@ -69,6 +85,11 @@ function AudioBubble({ url, isOwn }) {
 
 // ─── MessageBubble ────────────────────────────────────────────────────────────
 
+function formatTime(ts) {
+  if (!ts) return '';
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
 function MessageBubble({ msg, isOwn }) {
   const renderContent = () => {
     if (msg.mediaType === 'image' && msg.mediaUrl) {
@@ -77,6 +98,7 @@ function MessageBubble({ msg, isOwn }) {
           source={{ uri: msg.mediaUrl }}
           style={s.mediaImage}
           resizeMode="cover"
+          accessibilityLabel="Shared image"
         />
       );
     }
@@ -85,6 +107,8 @@ function MessageBubble({ msg, isOwn }) {
         <TouchableOpacity
           onPress={() => Linking.openURL(msg.mediaUrl)}
           activeOpacity={0.8}
+          accessibilityLabel="Play video"
+          accessibilityRole="button"
         >
           <View style={s.videoRow}>
             <Text style={s.videoIcon}>▶</Text>
@@ -108,9 +132,12 @@ function MessageBubble({ msg, isOwn }) {
   return (
     <View style={[s.bubble, isOwn ? s.ownBubble : s.theirBubble]}>
       {renderContent()}
-      {isOwn && (
-        <Text style={s.sentMark}>sent</Text>
-      )}
+      <View style={s.bubbleMeta}>
+        <Text style={[s.timeText, isOwn && s.timeTextOwn]}>
+          {formatTime(msg.clientTimestamp)}
+        </Text>
+        {isOwn && <Text style={s.sentMark}>sent</Text>}
+      </View>
     </View>
   );
 }
@@ -124,19 +151,42 @@ export default function ChatScreen({ route, navigation }) {
   const [messages, setMessages]     = useState([]);
   const [input, setInput]           = useState('');
   const [deviceId, setDeviceId]     = useState(null);
+  const [clearedAt, setClearedAt]   = useState(0);
   const [isUploading, setUploading] = useState(false);
   const [isRecording, setRecording] = useState(false);
   const [recSecs, setRecSecs]       = useState(0);
-  const recTimer = useRef(null);
+  const [optionsVisible, setOptionsVisible]           = useState(false);
+  const [clearConfirmVisible, setClearConfirmVisible] = useState(false);
+  const recTimer    = useRef(null);
+  const recMaxTimer = useRef(null);
 
-  // Leave the room — delete all messages (Snapchat: messages die when you exit)
-  const leaveRoom = useCallback(async () => {
+  const showOptions  = useCallback(() => setOptionsVisible(true), []);
+  const hideOptions  = useCallback(() => setOptionsVisible(false), []);
+
+  // Leave room — messages are kept, this device just returns to setup
+  const leaveRoom = useCallback(() => {
+    hideOptions();
     clearRoomCode();
-    await deleteAllMessages(roomCode).catch(() => {});
     navigation.replace('RoomSetup');
-  }, [roomCode, navigation]);
+  }, [navigation, hideOptions]);
 
-  // Back button → calculator (without deleting messages — just hides the chat)
+  const openClearConfirm = useCallback(() => {
+    hideOptions();
+    setClearConfirmVisible(true);
+  }, [hideOptions]);
+
+  const cancelClear = useCallback(() => setClearConfirmVisible(false), []);
+
+  // Clear chat for me — hides existing messages on this device only.
+  // Messages stay in Firebase, so the other member is unaffected.
+  const confirmClear = useCallback(async () => {
+    const ts = Date.now();
+    await setClearedAtStorage(roomCode, ts).catch(() => {});
+    setClearedAt(ts);
+    setClearConfirmVisible(false);
+  }, [roomCode]);
+
+  // Back button → calculator (no deletion)
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       navigation.navigate('Calculator');
@@ -147,7 +197,7 @@ export default function ChatScreen({ route, navigation }) {
 
   useEffect(() => {
     getDeviceId().then(setDeviceId);
-    purgeStaleMessages(roomCode).catch(() => {}); // clean up crash orphans
+    getClearedAt(roomCode).then(setClearedAt);
   }, [roomCode]);
 
   useEffect(() => {
@@ -158,10 +208,11 @@ export default function ChatScreen({ route, navigation }) {
     return unsub;
   }, [roomCode, deviceId]);
 
-  // Clean up recording timer on unmount
+  // Clean up timers on unmount
   useEffect(() => {
     return () => {
-      if (recTimer.current) clearInterval(recTimer.current);
+      if (recTimer.current)    clearInterval(recTimer.current);
+      if (recMaxTimer.current) clearTimeout(recMaxTimer.current);
     };
   }, []);
 
@@ -169,7 +220,13 @@ export default function ChatScreen({ route, navigation }) {
     const text = input.trim();
     if (!text || !deviceId) return;
     setInput('');
-    await sendMessage(roomCode, text, deviceId).catch(() => {});
+    try {
+      await sendMessage(roomCode, text, deviceId);
+      Vibration.vibrate(30);
+    } catch {
+      setInput(text); // restore unsent text
+      Alert.alert('Send failed', 'Message not delivered. Please try again.');
+    }
   }, [input, roomCode, deviceId]);
 
   const sendMedia = useCallback(async (uri, mimeType, mediaType) => {
@@ -178,6 +235,7 @@ export default function ChatScreen({ route, navigation }) {
     try {
       const { url, path } = await uploadMedia(roomCode, uri, mimeType);
       await sendMessage(roomCode, null, deviceId, { type: mediaType, url, path });
+      Vibration.vibrate(30);
     } catch {
       Alert.alert('Upload failed', 'Could not send the file. Please try again.');
     } finally {
@@ -217,6 +275,8 @@ export default function ChatScreen({ route, navigation }) {
       setRecSecs(0);
       await audioRecorderPlayer.startRecorder();
       recTimer.current = setInterval(() => setRecSecs((s) => s + 1), 1000);
+      // Auto-stop at MAX_RECORD_SECS
+      recMaxTimer.current = setTimeout(stopRecording, MAX_RECORD_SECS * 1000);
     } catch {
       setRecording(false);
       Alert.alert('Mic error', 'Could not access microphone.');
@@ -225,6 +285,7 @@ export default function ChatScreen({ route, navigation }) {
 
   const stopRecording = useCallback(async () => {
     clearInterval(recTimer.current);
+    clearTimeout(recMaxTimer.current);
     setRecording(false);
     try {
       const uri = await audioRecorderPlayer.stopRecorder();
@@ -240,17 +301,19 @@ export default function ChatScreen({ route, navigation }) {
       { text: 'Photo / Video Library', onPress: pickFromGallery },
       { text: 'Camera', onPress: openCamera },
       {
-        text: isRecording ? 'Stop Recording' : 'Record Voice',
+        text: isRecording
+          ? `Stop Recording (${MAX_RECORD_SECS - recSecs}s left)`
+          : 'Record Voice',
         onPress: isRecording ? stopRecording : startRecording,
       },
       { text: 'Cancel', style: 'cancel' },
     ]);
-  }, [pickFromGallery, openCamera, isRecording, startRecording, stopRecording]);
+  }, [pickFromGallery, openCamera, isRecording, recSecs, startRecording, stopRecording]);
 
   return (
     <KeyboardAvoidingView
       style={s.root}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior="padding"
       keyboardVerticalOffset={0}
     >
       {/* Header — respects status bar height */}
@@ -259,12 +322,20 @@ export default function ChatScreen({ route, navigation }) {
           onPress={() => navigation.navigate('Calculator')}
           hitSlop={16}
           style={s.headerBtn}
+          accessibilityLabel="Back to calculator"
+          accessibilityRole="button"
         >
           <Text style={s.backArrow}>‹</Text>
         </TouchableOpacity>
         <Text style={s.roomLabel}>#{roomCode}</Text>
-        <TouchableOpacity onPress={leaveRoom} hitSlop={16} style={s.headerBtn}>
-          <Text style={s.leaveBtn}>Leave</Text>
+        <TouchableOpacity
+          onPress={showOptions}
+          hitSlop={16}
+          style={[s.headerBtn, s.headerBtnRight]}
+          accessibilityLabel="Chat options"
+          accessibilityRole="button"
+        >
+          <Text style={s.optionsBtn}>⋯</Text>
         </TouchableOpacity>
       </View>
 
@@ -272,7 +343,9 @@ export default function ChatScreen({ route, navigation }) {
       {isRecording && (
         <View style={s.recBanner}>
           <View style={s.recDot} />
-          <Text style={s.recText}>Recording… {recSecs}s</Text>
+          <Text style={s.recText}>
+            Recording… {recSecs}s / {MAX_RECORD_SECS}s
+          </Text>
           <TouchableOpacity onPress={stopRecording} hitSlop={12}>
             <Text style={s.recStop}>Send</Text>
           </TouchableOpacity>
@@ -281,30 +354,37 @@ export default function ChatScreen({ route, navigation }) {
 
       {/* Message list */}
       <FlatList
-        data={[...messages].reverse()}
+        data={messages.filter((m) => m.clientTimestamp > clearedAt).reverse()}
         keyExtractor={(item) => item.id}
         inverted
         contentContainerStyle={s.list}
         keyboardShouldPersistTaps="handled"
+        removeClippedSubviews
         renderItem={({ item }) => (
           <MessageBubble msg={item} isOwn={item.senderId === deviceId} />
         )}
         ListEmptyComponent={
-          <Text style={s.emptyHint}>Messages vanish when you leave.</Text>
+          <Text style={s.emptyHint}>No messages yet.</Text>
         }
       />
 
       {/* Upload indicator */}
       {isUploading && (
         <View style={s.uploadBar}>
-          <ActivityIndicator size="small" color="#ff9f0a" />
+          <ActivityIndicator size="small" color={C.accent} />
           <Text style={s.uploadText}>Uploading…</Text>
         </View>
       )}
 
       {/* Input bar — sits above gesture nav bar */}
-      <View style={[s.inputBar, { paddingBottom: Math.max(16, insets.bottom) }]}>
-        <TouchableOpacity onPress={showAttachSheet} style={s.attachBtn} hitSlop={8}>
+      <View style={[s.inputBar, { paddingBottom: Math.max(insets.bottom + 8, 20) }]}>
+        <TouchableOpacity
+          onPress={showAttachSheet}
+          style={s.attachBtn}
+          hitSlop={8}
+          accessibilityLabel="Attach media"
+          accessibilityRole="button"
+        >
           <Text style={s.attachIcon}>+</Text>
         </TouchableOpacity>
         <TextInput
@@ -312,25 +392,95 @@ export default function ChatScreen({ route, navigation }) {
           value={input}
           onChangeText={setInput}
           placeholder="Message"
-          placeholderTextColor="#555"
+          placeholderTextColor={C.placeholder}
           multiline
           maxLength={1000}
           returnKeyType="send"
           onSubmitEditing={handleSend}
           blurOnSubmit={false}
-          // Android multiline swallows Enter; this re-enables it as send
-          onKeyPress={({ nativeEvent }) => {
-            if (nativeEvent.key === 'Enter') handleSend();
-          }}
         />
         <TouchableOpacity
           onPress={handleSend}
           disabled={!input.trim()}
           style={[s.sendBtn, !input.trim() && s.sendBtnDisabled]}
+          accessibilityLabel="Send message"
+          accessibilityRole="button"
         >
           <Text style={s.sendArrow}>↑</Text>
         </TouchableOpacity>
       </View>
+
+      {/* Options bottom sheet */}
+      <Modal
+        visible={optionsVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={hideOptions}
+        statusBarTranslucent
+      >
+        <View style={s.modalRoot}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={hideOptions} />
+          <View style={[s.sheet, { paddingBottom: Math.max(insets.bottom, 16) }]}>
+            <View style={s.sheetGroup}>
+              <TouchableOpacity
+                onPress={openClearConfirm}
+                style={s.sheetRow}
+                activeOpacity={0.6}
+                accessibilityRole="button"
+              >
+                <Text style={s.sheetRowTextDestructive}>Clear chat for me</Text>
+              </TouchableOpacity>
+              <View style={s.sheetDivider} />
+              <TouchableOpacity
+                onPress={leaveRoom}
+                style={s.sheetRow}
+                activeOpacity={0.6}
+                accessibilityRole="button"
+              >
+                <Text style={s.sheetRowText}>Leave room</Text>
+              </TouchableOpacity>
+            </View>
+            <View style={[s.sheetGroup, s.sheetCancelGroup]}>
+              <TouchableOpacity
+                onPress={hideOptions}
+                style={s.sheetRow}
+                activeOpacity={0.6}
+                accessibilityRole="button"
+              >
+                <Text style={s.sheetRowTextCancel}>Cancel</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Clear chat confirmation */}
+      <Modal
+        visible={clearConfirmVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={cancelClear}
+        statusBarTranslucent
+      >
+        <View style={s.modalRootCenter}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={cancelClear} />
+          <View style={s.dialog}>
+            <Text style={s.dialogTitle}>Clear chat?</Text>
+            <Text style={s.dialogBody}>
+              This clears the conversation on your device only. Messages stay
+              for the other person and can't be recovered here.
+            </Text>
+            <View style={s.dialogActions}>
+              <TouchableOpacity onPress={cancelClear} hitSlop={8} activeOpacity={0.6}>
+                <Text style={s.dialogCancel}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={confirmClear} hitSlop={8} activeOpacity={0.6}>
+                <Text style={s.dialogDestructive}>Clear</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -338,7 +488,7 @@ export default function ChatScreen({ route, navigation }) {
 // ─── Styles ───────────────────────────────────────────────────────────────────
 
 const s = StyleSheet.create({
-  root: { flex: 1, backgroundColor: '#0a0a0a' },
+  root: { flex: 1, backgroundColor: C.bg },
 
   header: {
     flexDirection: 'row',
@@ -347,29 +497,30 @@ const s = StyleSheet.create({
     paddingHorizontal: 20,
     paddingBottom: 14,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#2a2a2a',
+    borderBottomColor: C.border,
   },
   headerBtn: { minWidth: 44, justifyContent: 'center' },
-  backArrow: { color: '#ff9f0a', fontSize: 34 },
+  backArrow: { color: C.accent, fontSize: 34 },
   roomLabel: {
-    color: '#888',
+    color: C.textSecondary,
     fontSize: 15,
     letterSpacing: 2,
     fontWeight: '600',
   },
-  leaveBtn: { color: '#555', fontSize: 15, textAlign: 'right' },
+  headerBtnRight: { alignItems: 'flex-end' },
+  optionsBtn: { color: C.accent, fontSize: 28, lineHeight: 28, textAlign: 'right' },
 
   recBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#1a0000',
+    backgroundColor: C.recBanner,
     paddingHorizontal: 18,
     paddingVertical: 10,
     gap: 12,
   },
-  recDot:  { width: 10, height: 10, borderRadius: 5, backgroundColor: '#ff3b30' },
-  recText: { color: '#ff3b30', flex: 1, fontSize: 14 },
-  recStop: { color: '#ff9f0a', fontSize: 14, fontWeight: '600' },
+  recDot:  { width: 10, height: 10, borderRadius: 5, backgroundColor: C.error },
+  recText: { color: C.error, flex: 1, fontSize: 14 },
+  recStop: { color: C.accent, fontSize: 14, fontWeight: '600' },
 
   list: {
     paddingHorizontal: 14,
@@ -378,53 +529,57 @@ const s = StyleSheet.create({
     justifyContent: 'flex-end',
   },
   emptyHint: {
-    color: '#2a2a2a',
+    color: C.textDim,
     fontSize: 14,
     textAlign: 'center',
     marginTop: 60,
   },
 
   bubble: {
-    maxWidth: '78%',
+    maxWidth: MAX_BUBBLE_WIDTH,
     borderRadius: 20,
-    paddingVertical: 10,
-    paddingHorizontal: 16,
-    marginVertical: 4,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    marginVertical: 3,
     overflow: 'hidden',
   },
   ownBubble: {
     alignSelf: 'flex-end',
-    backgroundColor: '#ff9f0a',
+    backgroundColor: C.ownBubble,
     borderBottomRightRadius: 5,
   },
   theirBubble: {
     alignSelf: 'flex-start',
-    backgroundColor: '#1e1e1e',
+    backgroundColor: C.theirBubble,
     borderBottomLeftRadius: 5,
   },
 
   msgText: { fontSize: 16, lineHeight: 22 },
   ownText:   { color: '#000' },
-  theirText: { color: '#fff' },
+  theirText: { color: C.textPrimary },
 
-  sentMark: {
-    fontSize: 11,
-    color: 'rgba(0,0,0,0.38)',
-    textAlign: 'right',
-    marginTop: 3,
+  bubbleMeta: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 2,
   },
+  timeText:    { fontSize: 10, color: 'rgba(255,255,255,0.45)' },
+  timeTextOwn: { color: 'rgba(0,0,0,0.38)' },
+  sentMark:    { fontSize: 10, color: 'rgba(0,0,0,0.38)' },
 
-  mediaImage: { width: 220, height: 220, borderRadius: 12 },
+  mediaImage: { width: 200, height: 200, borderRadius: 12 },
 
   videoRow:      { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 4 },
-  videoIcon:     { fontSize: 22, color: '#fff' },
-  videoLabel:    { color: '#fff', fontSize: 14 },
+  videoIcon:     { fontSize: 22, color: C.textPrimary },
+  videoLabel:    { color: C.textPrimary, fontSize: 14 },
   videoLabelOwn: { color: '#000' },
 
   audioRow:     { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 4 },
-  audioIcon:    { fontSize: 22, color: '#fff' },
+  audioIcon:    { fontSize: 22, color: C.textPrimary },
   audioIconOwn: { color: '#000' },
-  audioDur:     { fontSize: 14, color: '#aaa' },
+  audioDur:     { fontSize: 14, color: C.textSecondary },
   audioDurOwn:  { color: '#000' },
 
   uploadBar: {
@@ -435,7 +590,7 @@ const s = StyleSheet.create({
     paddingVertical: 8,
     backgroundColor: '#111',
   },
-  uploadText: { color: '#888', fontSize: 13 },
+  uploadText: { color: C.textSecondary, fontSize: 13 },
 
   inputBar: {
     flexDirection: 'row',
@@ -443,24 +598,24 @@ const s = StyleSheet.create({
     paddingTop: 10,
     paddingHorizontal: 12,
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: '#2a2a2a',
-    backgroundColor: '#0a0a0a',
+    borderTopColor: C.border,
+    backgroundColor: C.bg,
   },
   attachBtn: {
     width: 40,
     height: 40,
     borderRadius: 20,
-    backgroundColor: '#1c1c1e',
+    backgroundColor: C.surface,
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 8,
     marginBottom: 2,
   },
-  attachIcon: { color: '#ff9f0a', fontSize: 24, fontWeight: '300', lineHeight: 26 },
+  attachIcon: { color: C.accent, fontSize: 24, fontWeight: '300', lineHeight: 26 },
   textInput: {
     flex: 1,
-    backgroundColor: '#1c1c1e',
-    color: '#fff',
+    backgroundColor: C.surface,
+    color: C.textPrimary,
     fontSize: 16,
     borderRadius: 22,
     paddingHorizontal: 16,
@@ -472,11 +627,97 @@ const s = StyleSheet.create({
     width: 42,
     height: 42,
     borderRadius: 21,
-    backgroundColor: '#ff9f0a',
+    backgroundColor: C.accent,
     justifyContent: 'center',
     alignItems: 'center',
     marginBottom: 1,
   },
-  sendBtnDisabled: { backgroundColor: '#2a2a2a' },
+  sendBtnDisabled: { backgroundColor: C.border },
   sendArrow: { color: '#000', fontSize: 21, fontWeight: '700' },
+
+  // Options bottom sheet
+  // Backdrop is a separate sibling Pressable (see JSX) so it can never
+  // steal the touch responder from the buttons it contains.
+  modalRoot: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    justifyContent: 'flex-end',
+  },
+  modalRootCenter: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    justifyContent: 'center',
+  },
+  sheet: {
+    paddingHorizontal: 12,
+    paddingTop: 8,
+  },
+  sheetGroup: {
+    backgroundColor: C.surface,
+    borderRadius: 14,
+    overflow: 'hidden',
+  },
+  sheetCancelGroup: {
+    marginTop: 8,
+  },
+  sheetDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: C.border,
+  },
+  sheetRow: {
+    paddingVertical: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sheetRowText: {
+    color: C.textPrimary,
+    fontSize: 17,
+    fontWeight: '500',
+  },
+  sheetRowTextDestructive: {
+    color: C.error,
+    fontSize: 17,
+    fontWeight: '500',
+  },
+  sheetRowTextCancel: {
+    color: C.accent,
+    fontSize: 17,
+    fontWeight: '700',
+  },
+
+  // Centered confirmation dialog
+  dialog: {
+    alignSelf: 'center',
+    width: '84%',
+    backgroundColor: C.surface,
+    borderRadius: 16,
+    padding: 22,
+  },
+  dialogTitle: {
+    color: C.textPrimary,
+    fontSize: 18,
+    fontWeight: '700',
+    marginBottom: 10,
+  },
+  dialogBody: {
+    color: C.textSecondary,
+    fontSize: 14,
+    lineHeight: 20,
+    marginBottom: 24,
+  },
+  dialogActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 24,
+  },
+  dialogCancel: {
+    color: C.textSecondary,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  dialogDestructive: {
+    color: C.error,
+    fontSize: 15,
+    fontWeight: '700',
+  },
 });

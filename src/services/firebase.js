@@ -79,7 +79,7 @@ export async function deleteMessage(roomCode, messageId, mediaPath) {
   await deleteDoc(ref);
 }
 
-// Wipe all messages when either user leaves — Snapchat-style ephemeral session
+// Delete every message in a room (utility; not called automatically anymore).
 export async function deleteAllMessages(roomCode) {
   const { getDocs } = await import('firebase/firestore');
   const snap = await getDocs(messagesRef(roomCode));
@@ -92,26 +92,6 @@ export async function deleteAllMessages(roomCode) {
       return deleteDoc(d.ref);
     }),
   );
-}
-
-// Fallback: purge orphaned messages older than 1 h (handles crashes / force-close)
-export async function purgeStaleMessages(roomCode) {
-  const cutoff = Date.now() - 60 * 60 * 1000;
-  const { getDocs } = await import('firebase/firestore');
-  const snap = await getDocs(messagesRef(roomCode));
-  const deletes = snap.docs
-    .filter((d) => {
-      const ts = d.data().clientTimestamp;
-      return ts && ts < cutoff;
-    })
-    .map((d) => {
-      const mp = d.data().mediaPath
-        ? decryptMessage(d.data().mediaPath, roomCode)
-        : null;
-      if (mp) deleteMedia(mp).catch(() => {});
-      return deleteDoc(d.ref);
-    });
-  await Promise.all(deletes);
 }
 
 // ─── Firebase Storage ─────────────────────────────────────────────────────────
