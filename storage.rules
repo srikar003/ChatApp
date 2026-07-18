@@ -1,0 +1,16 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // Media attached to messages — same open posture as firestore.rules;
+    // the room code is the shared secret, not Firebase auth.
+    match /rooms/{roomCode}/{fileName} {
+      allow read, write: if true;
+    }
+
+    // Block everything else
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

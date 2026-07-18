@@ -7,6 +7,13 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
+    // Per-device push registration (FCM token + notify preference).
+    // Same open posture as messages; the Cloud Function reads these via the
+    // Admin SDK (which bypasses rules) to decide who to push.
+    match /rooms/{roomCode}/devices/{deviceId} {
+      allow read, write: if true;
+    }
+
     // Block everything else
     match /{document=**} {
       allow read, write: if false;

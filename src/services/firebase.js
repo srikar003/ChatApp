@@ -5,6 +5,7 @@ import {
   addDoc,
   deleteDoc,
   doc,
+  setDoc,
   query,
   onSnapshot,
   serverTimestamp,
@@ -91,6 +92,30 @@ export async function deleteAllMessages(roomCode) {
       if (mp) deleteMedia(mp).catch(() => {});
       return deleteDoc(d.ref);
     }),
+  );
+}
+
+// ─── Device registration (for push notifications) ───────────────────────────
+// One doc per device in a room holds its FCM token + notify preference. The
+// Cloud Function reads these to decide who to push (skipping the sender and any
+// muted device). Storing the token is safe: encryption keys never leave devices.
+function deviceRef(roomCode, deviceId) {
+  return doc(db, 'rooms', roomCode.toUpperCase(), 'devices', deviceId);
+}
+
+export async function registerDevice(roomCode, deviceId, token, notifyEnabled) {
+  await setDoc(
+    deviceRef(roomCode, deviceId),
+    { token, notifyEnabled: !!notifyEnabled, updatedAt: Date.now() },
+    { merge: true },
+  );
+}
+
+export async function setDeviceNotify(roomCode, deviceId, notifyEnabled) {
+  await setDoc(
+    deviceRef(roomCode, deviceId),
+    { notifyEnabled: !!notifyEnabled, updatedAt: Date.now() },
+    { merge: true },
   );
 }
 

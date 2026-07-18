@@ -3,6 +3,10 @@ apply plugin: "com.facebook.react"
 
 react {
     // Autolinking is handled by the react-native-gradle-plugin
+
+    // Bundle the JS into debug builds too, so app-debug.apk runs standalone
+    // (without a Metro dev server) — same as release, just debug-signed.
+    debuggableVariants = []
 }
 
 android {

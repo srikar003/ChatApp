@@ -26,12 +26,17 @@ import {
   clearRoomCode,
   getClearedAt,
   setClearedAt as setClearedAtStorage,
+  getLastRead,
+  setLastRead,
+  getNotifyEnabled,
+  setNotifyEnabled as setNotifyEnabledStorage,
 } from '../utils/storage';
 import {
   subscribeToMessages,
   sendMessage,
   uploadMedia,
 } from '../services/firebase';
+import { clearUnreadDot } from '../services/unreadDot';
 import { C } from '../theme/colors';
 
 const audioRecorderPlayer = new AudioRecorderPlayer();
@@ -157,6 +162,10 @@ export default function ChatScreen({ route, navigation }) {
   const [recSecs, setRecSecs]       = useState(0);
   const [optionsVisible, setOptionsVisible]           = useState(false);
   const [clearConfirmVisible, setClearConfirmVisible] = useState(false);
+  // Unread divider: capture the last-read time once on entry so the divider
+  // stays put for this visit even as we mark newer messages read.
+  const [lastReadAt, setLastReadAt] = useState(null);
+  const [notifyEnabled, setNotifyEnabled] = useState(true);
   const recTimer    = useRef(null);
   const recMaxTimer = useRef(null);
 
@@ -198,6 +207,9 @@ export default function ChatScreen({ route, navigation }) {
   useEffect(() => {
     getDeviceId().then(setDeviceId);
     getClearedAt(roomCode).then(setClearedAt);
+    getLastRead(roomCode).then(setLastReadAt);
+    getNotifyEnabled().then(setNotifyEnabled);
+    clearUnreadDot(); // opening the chat counts as having read it
   }, [roomCode]);
 
   useEffect(() => {
@@ -207,6 +219,24 @@ export default function ChatScreen({ route, navigation }) {
     });
     return unsub;
   }, [roomCode, deviceId]);
+
+  // While the chat is open, everything is considered read: persist the newest
+  // message time so the next visit's "Unread" divider lands correctly.
+  useEffect(() => {
+    if (!messages.length) return;
+    const newest = messages.reduce((m, x) => Math.max(m, x.clientTimestamp || 0), 0);
+    if (newest) setLastRead(roomCode, newest).catch(() => {});
+  }, [messages, roomCode]);
+
+  const toggleNotify = useCallback(async () => {
+    const next = !notifyEnabled;
+    setNotifyEnabled(next);
+    Vibration.vibrate(15);
+    await setNotifyEnabledStorage(next).catch(() => {});
+    if (!next) await clearUnreadDot();
+    // Remote FCM registration (killed-app coverage) is wired once the native
+    // messaging package is installed — see src/services/notifications.js.
+  }, [notifyEnabled]);
 
   // Clean up timers on unmount
   useEffect(() => {
@@ -310,6 +340,16 @@ export default function ChatScreen({ route, navigation }) {
     ]);
   }, [pickFromGallery, openCamera, isRecording, recSecs, startRecording, stopRecording]);
 
+  // messages arrive oldest→newest; the list is inverted so we feed it reversed.
+  const visibleMessages = messages.filter((m) => m.clientTimestamp > clearedAt);
+  // oldest message from the other person that arrived after our last visit
+  const firstUnread = lastReadAt
+    ? visibleMessages.find(
+        (m) => m.clientTimestamp > lastReadAt && m.senderId !== deviceId,
+      )
+    : null;
+  const firstUnreadId = firstUnread ? firstUnread.id : null;
+
   return (
     <KeyboardAvoidingView
       style={s.root}
@@ -328,15 +368,28 @@ export default function ChatScreen({ route, navigation }) {
           <Text style={s.backArrow}>‹</Text>
         </TouchableOpacity>
         <Text style={s.roomLabel}>#{roomCode}</Text>
-        <TouchableOpacity
-          onPress={showOptions}
-          hitSlop={16}
-          style={[s.headerBtn, s.headerBtnRight]}
-          accessibilityLabel="Chat options"
-          accessibilityRole="button"
-        >
-          <Text style={s.optionsBtn}>⋯</Text>
-        </TouchableOpacity>
+        <View style={s.headerRight}>
+          <TouchableOpacity
+            onPress={toggleNotify}
+            hitSlop={12}
+            style={s.headerIconBtn}
+            accessibilityLabel={notifyEnabled ? 'Notifications on, tap to hide' : 'Notifications off, tap to show'}
+            accessibilityRole="button"
+          >
+            <Text style={[s.bellIcon, !notifyEnabled && s.bellIconOff]}>
+              {notifyEnabled ? '🔔' : '🔕'}
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={showOptions}
+            hitSlop={12}
+            style={s.headerIconBtn}
+            accessibilityLabel="Chat options"
+            accessibilityRole="button"
+          >
+            <Text style={s.optionsBtn}>⋯</Text>
+          </TouchableOpacity>
+        </View>
       </View>
 
       {/* Recording banner */}
@@ -354,14 +407,23 @@ export default function ChatScreen({ route, navigation }) {
 
       {/* Message list */}
       <FlatList
-        data={messages.filter((m) => m.clientTimestamp > clearedAt).reverse()}
+        data={[...visibleMessages].reverse()}
         keyExtractor={(item) => item.id}
         inverted
         contentContainerStyle={s.list}
         keyboardShouldPersistTaps="handled"
         removeClippedSubviews
         renderItem={({ item }) => (
-          <MessageBubble msg={item} isOwn={item.senderId === deviceId} />
+          <>
+            {item.id === firstUnreadId && (
+              <View style={s.unreadDivider}>
+                <View style={s.unreadLine} />
+                <Text style={s.unreadLabel}>Unread</Text>
+                <View style={s.unreadLine} />
+              </View>
+            )}
+            <MessageBubble msg={item} isOwn={item.senderId === deviceId} />
+          </>
         )}
         ListEmptyComponent={
           <Text style={s.emptyHint}>No messages yet.</Text>
@@ -422,6 +484,17 @@ export default function ChatScreen({ route, navigation }) {
           <Pressable style={StyleSheet.absoluteFill} onPress={hideOptions} />
           <View style={[s.sheet, { paddingBottom: Math.max(insets.bottom, 16) }]}>
             <View style={s.sheetGroup}>
+              <TouchableOpacity
+                onPress={() => { toggleNotify(); }}
+                style={s.sheetRow}
+                activeOpacity={0.6}
+                accessibilityRole="button"
+              >
+                <Text style={s.sheetRowText}>
+                  {notifyEnabled ? 'Hide notifications' : 'Show notifications'}
+                </Text>
+              </TouchableOpacity>
+              <View style={s.sheetDivider} />
               <TouchableOpacity
                 onPress={openClearConfirm}
                 style={s.sheetRow}
@@ -507,8 +580,21 @@ const s = StyleSheet.create({
     letterSpacing: 2,
     fontWeight: '600',
   },
-  headerBtnRight: { alignItems: 'flex-end' },
+  headerRight: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  headerIconBtn: { minWidth: 34, alignItems: 'center', justifyContent: 'center' },
+  bellIcon: { fontSize: 18 },
+  bellIconOff: { opacity: 0.5 },
   optionsBtn: { color: C.accent, fontSize: 28, lineHeight: 28, textAlign: 'right' },
+
+  unreadDivider: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginVertical: 10,
+    paddingHorizontal: 8,
+  },
+  unreadLine: { flex: 1, height: StyleSheet.hairlineWidth, backgroundColor: C.accent, opacity: 0.5 },
+  unreadLabel: { color: C.accent, fontSize: 11, fontWeight: '700', letterSpacing: 1 },
 
   recBanner: {
     flexDirection: 'row',
