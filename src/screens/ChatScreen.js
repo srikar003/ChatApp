@@ -17,10 +17,11 @@ import {
   Dimensions,
   Modal,
   Pressable,
+  Animated,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
-import { Swipeable } from 'react-native-gesture-handler';
+import { Swipeable, PinchGestureHandler, PanGestureHandler, State } from 'react-native-gesture-handler';
 import Clipboard from '@react-native-clipboard/clipboard';
 import AudioRecorderPlayer from 'react-native-audio-recorder-player';
 import {
@@ -206,6 +207,107 @@ function MessageBubble({ msg, isOwn, deviceId, onImagePress, onLongPress }) {
         {isOwn && <Text style={s.sentMark}>sent</Text>}
       </View>
     </Pressable>
+  );
+}
+
+// ─── ZoomableImage ────────────────────────────────────────────────────────────
+// Pinch-to-zoom (clamped 1x–4x) with single-finger panning once zoomed in.
+// Panning is disabled at 1x so it never fights the pinch gesture.
+
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 4;
+
+function ZoomableImage({ uri }) {
+  const pinchRef = useRef(null);
+  const panRef   = useRef(null);
+
+  const baseScale   = useRef(new Animated.Value(1)).current;
+  const pinchScale  = useRef(new Animated.Value(1)).current;
+  const scale       = useRef(Animated.multiply(baseScale, pinchScale)).current;
+  const panX        = useRef(new Animated.Value(0)).current;
+  const panY        = useRef(new Animated.Value(0)).current;
+  const gestureX    = useRef(new Animated.Value(0)).current;
+  const gestureY    = useRef(new Animated.Value(0)).current;
+
+  const lastScale     = useRef(1);
+  const lastTranslate = useRef({ x: 0, y: 0 });
+  const [isZoomed, setIsZoomed] = useState(false);
+
+  const onPinchEvent = Animated.event(
+    [{ nativeEvent: { scale: pinchScale } }],
+    { useNativeDriver: true },
+  );
+
+  const onPinchStateChange = (event) => {
+    if (event.nativeEvent.oldState === State.ACTIVE) {
+      const next = Math.min(Math.max(lastScale.current * event.nativeEvent.scale, MIN_ZOOM), MAX_ZOOM);
+      lastScale.current = next;
+      baseScale.setValue(next);
+      pinchScale.setValue(1);
+      const zoomed = next > 1;
+      setIsZoomed(zoomed);
+      if (!zoomed) {
+        lastTranslate.current = { x: 0, y: 0 };
+        panX.setValue(0);
+        panY.setValue(0);
+      }
+    }
+  };
+
+  const onPanEvent = Animated.event(
+    [{ nativeEvent: { translationX: gestureX, translationY: gestureY } }],
+    { useNativeDriver: true },
+  );
+
+  const onPanStateChange = (event) => {
+    if (event.nativeEvent.oldState === State.ACTIVE) {
+      lastTranslate.current = {
+        x: lastTranslate.current.x + event.nativeEvent.translationX,
+        y: lastTranslate.current.y + event.nativeEvent.translationY,
+      };
+      panX.setValue(lastTranslate.current.x);
+      panY.setValue(lastTranslate.current.y);
+      gestureX.setValue(0);
+      gestureY.setValue(0);
+    }
+  };
+
+  return (
+    <PanGestureHandler
+      ref={panRef}
+      simultaneousHandlers={pinchRef}
+      onGestureEvent={onPanEvent}
+      onHandlerStateChange={onPanStateChange}
+      enabled={isZoomed}
+      minPointers={1}
+      maxPointers={1}
+      style={StyleSheet.absoluteFill}
+    >
+      <Animated.View style={StyleSheet.absoluteFill}>
+        <PinchGestureHandler
+          ref={pinchRef}
+          simultaneousHandlers={panRef}
+          onGestureEvent={onPinchEvent}
+          onHandlerStateChange={onPinchStateChange}
+        >
+          <Animated.Image
+            source={{ uri }}
+            style={[
+              s.viewerImage,
+              {
+                transform: [
+                  { translateX: Animated.add(panX, gestureX) },
+                  { translateY: Animated.add(panY, gestureY) },
+                  { scale },
+                ],
+              },
+            ]}
+            resizeMode="contain"
+            accessibilityLabel="Full screen image"
+          />
+        </PinchGestureHandler>
+      </Animated.View>
+    </PanGestureHandler>
   );
 }
 
@@ -751,15 +853,7 @@ export default function ChatScreen({ route, navigation }) {
         statusBarTranslucent
       >
         <View style={s.viewerRoot}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={closeViewer} />
-          {viewerUrl && (
-            <Image
-              source={{ uri: viewerUrl }}
-              style={s.viewerImage}
-              resizeMode="contain"
-              accessibilityLabel="Full screen image"
-            />
-          )}
+          {viewerUrl && <ZoomableImage uri={viewerUrl} />}
           <TouchableOpacity
             onPress={closeViewer}
             hitSlop={16}
