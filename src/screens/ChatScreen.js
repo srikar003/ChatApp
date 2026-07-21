@@ -21,7 +21,13 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
-import { Swipeable, PinchGestureHandler, PanGestureHandler, State } from 'react-native-gesture-handler';
+import {
+  Swipeable,
+  PinchGestureHandler,
+  PanGestureHandler,
+  State,
+  GestureHandlerRootView,
+} from 'react-native-gesture-handler';
 import Clipboard from '@react-native-clipboard/clipboard';
 import AudioRecorderPlayer from 'react-native-audio-recorder-player';
 import {
@@ -852,7 +858,7 @@ export default function ChatScreen({ route, navigation }) {
         onRequestClose={closeViewer}
         statusBarTranslucent
       >
-        <View style={s.viewerRoot}>
+        <GestureHandlerRootView style={s.viewerRoot}>
           {viewerUrl && <ZoomableImage uri={viewerUrl} />}
           <TouchableOpacity
             onPress={closeViewer}
@@ -863,7 +869,7 @@ export default function ChatScreen({ route, navigation }) {
           >
             <Text style={s.viewerCloseText}>✕</Text>
           </TouchableOpacity>
-        </View>
+        </GestureHandlerRootView>
       </Modal>
     </KeyboardAvoidingView>
   );
