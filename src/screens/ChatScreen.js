@@ -20,6 +20,8 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
+import { Swipeable } from 'react-native-gesture-handler';
+import Clipboard from '@react-native-clipboard/clipboard';
 import AudioRecorderPlayer from 'react-native-audio-recorder-player';
 import {
   getDeviceId,
@@ -95,16 +97,59 @@ function formatTime(ts) {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-function MessageBubble({ msg, isOwn }) {
+// Matches http(s):// URLs and bare www.* hosts so they can be split out and
+// rendered as tappable links inside an otherwise plain message. String.split
+// with a capturing group interleaves the captured matches at odd indices, so
+// we don't need to re-test each part (avoids lastIndex statefulness bugs).
+const URL_REGEX = /((?:https?:\/\/|www\.)[^\s]+)/gi;
+
+function renderTextWithLinks(text, isOwn) {
+  const parts = text.split(URL_REGEX);
+  return parts.map((part, i) => {
+    if (!part) return null;
+    const isUrl = i % 2 === 1;
+    if (isUrl) {
+      const href = part.startsWith('http') ? part : `https://${part}`;
+      return (
+        <Text
+          key={i}
+          style={isOwn ? s.linkTextOwn : s.linkText}
+          onPress={() => Linking.openURL(href).catch(() => {})}
+        >
+          {part}
+        </Text>
+      );
+    }
+    return part;
+  });
+}
+
+// Short label used for a reply preview when the quoted message is media.
+function mediaPreviewLabel(msg) {
+  if (msg.text) return msg.text;
+  if (msg.mediaType === 'image') return 'Photo';
+  if (msg.mediaType === 'video') return 'Video';
+  if (msg.mediaType === 'audio') return 'Voice message';
+  return '';
+}
+
+function MessageBubble({ msg, isOwn, deviceId, onImagePress, onLongPress }) {
   const renderContent = () => {
     if (msg.mediaType === 'image' && msg.mediaUrl) {
       return (
-        <Image
-          source={{ uri: msg.mediaUrl }}
-          style={s.mediaImage}
-          resizeMode="cover"
-          accessibilityLabel="Shared image"
-        />
+        <TouchableOpacity
+          onPress={() => onImagePress(msg.mediaUrl)}
+          activeOpacity={0.85}
+          accessibilityLabel="View image full screen"
+          accessibilityRole="button"
+        >
+          <Image
+            source={{ uri: msg.mediaUrl }}
+            style={s.mediaImage}
+            resizeMode="cover"
+            accessibilityLabel="Shared image"
+          />
+        </TouchableOpacity>
       );
     }
     if (msg.mediaType === 'video' && msg.mediaUrl) {
@@ -129,13 +174,30 @@ function MessageBubble({ msg, isOwn }) {
     }
     return (
       <Text style={[s.msgText, isOwn ? s.ownText : s.theirText]}>
-        {msg.text}
+        {renderTextWithLinks(msg.text, isOwn)}
       </Text>
     );
   };
 
   return (
-    <View style={[s.bubble, isOwn ? s.ownBubble : s.theirBubble]}>
+    <Pressable
+      onLongPress={() => onLongPress(msg)}
+      delayLongPress={350}
+      style={[s.bubble, isOwn ? s.ownBubble : s.theirBubble]}
+    >
+      {msg.replyTo && (
+        <View style={s.quoteBlock}>
+          <Text style={[s.quoteSender, isOwn && s.quoteSenderOwn]}>
+            {msg.replyTo.sender === deviceId ? 'You' : 'Them'}
+          </Text>
+          <Text
+            style={[s.quoteText, isOwn && s.quoteTextOwn]}
+            numberOfLines={1}
+          >
+            {msg.replyTo.text}
+          </Text>
+        </View>
+      )}
       {renderContent()}
       <View style={s.bubbleMeta}>
         <Text style={[s.timeText, isOwn && s.timeTextOwn]}>
@@ -143,7 +205,7 @@ function MessageBubble({ msg, isOwn }) {
         </Text>
         {isOwn && <Text style={s.sentMark}>sent</Text>}
       </View>
-    </View>
+    </Pressable>
   );
 }
 
@@ -167,11 +229,33 @@ export default function ChatScreen({ route, navigation }) {
   // stays put for this visit even as we mark newer messages read.
   const [lastReadAt, setLastReadAt] = useState(null);
   const [notifyEnabled, setNotifyEnabled] = useState(true);
+  const [replyingTo, setReplyingTo] = useState(null);
+  const [viewerUrl, setViewerUrl]   = useState(null);
+  const [menuMsg, setMenuMsg]       = useState(null);
   const recTimer    = useRef(null);
   const recMaxTimer = useRef(null);
+  const swipeRefs   = useRef({});
 
   const showOptions  = useCallback(() => setOptionsVisible(true), []);
   const hideOptions  = useCallback(() => setOptionsVisible(false), []);
+
+  const openReply  = useCallback((msg) => { setReplyingTo(msg); Vibration.vibrate(15); }, []);
+  const cancelReply = useCallback(() => setReplyingTo(null), []);
+  const openViewer  = useCallback((url) => setViewerUrl(url), []);
+  const closeViewer = useCallback(() => setViewerUrl(null), []);
+  const openMenu    = useCallback((msg) => setMenuMsg(msg), []);
+  const closeMenu    = useCallback(() => setMenuMsg(null), []);
+
+  const copyMessage = useCallback(() => {
+    if (menuMsg?.text) Clipboard.setString(menuMsg.text);
+    Vibration.vibrate(15);
+    closeMenu();
+  }, [menuMsg, closeMenu]);
+
+  const replyFromMenu = useCallback(() => {
+    if (menuMsg) openReply(menuMsg);
+    closeMenu();
+  }, [menuMsg, openReply, closeMenu]);
 
   // Leave room — messages are kept, this device just returns to setup
   const leaveRoom = useCallback(() => {
@@ -250,17 +334,22 @@ export default function ChatScreen({ route, navigation }) {
   const handleSend = useCallback(async () => {
     const text = input.trim();
     if (!text || !deviceId || isSending) return;
+    const replyTo = replyingTo
+      ? { id: replyingTo.id, text: mediaPreviewLabel(replyingTo), sender: replyingTo.senderId }
+      : null;
     setInput('');
+    setReplyingTo(null);
     setSending(true);
     try {
-      await sendMessage(roomCode, text, deviceId);
+      await sendMessage(roomCode, text, deviceId, undefined, replyTo);
     } catch {
       setInput(text); // restore unsent text
+      if (replyTo) setReplyingTo(replyingTo);
       Alert.alert('Send failed', 'Message not delivered. Please try again.');
     } finally {
       setSending(false);
     }
-  }, [input, roomCode, deviceId, isSending]);
+  }, [input, roomCode, deviceId, isSending, replyingTo]);
 
   const sendMedia = useCallback(async (uri, mimeType, mediaType) => {
     if (!deviceId) return;
@@ -424,7 +513,29 @@ export default function ChatScreen({ route, navigation }) {
                 <View style={s.unreadLine} />
               </View>
             )}
-            <MessageBubble msg={item} isOwn={item.senderId === deviceId} />
+            <Swipeable
+              ref={(ref) => { if (ref) swipeRefs.current[item.id] = ref; }}
+              renderLeftActions={() => (
+                <View style={s.swipeReplyAction}>
+                  <Text style={s.swipeReplyIcon}>↩</Text>
+                </View>
+              )}
+              onSwipeableWillOpen={() => {
+                openReply(item);
+                swipeRefs.current[item.id]?.close();
+              }}
+              friction={2}
+              leftThreshold={40}
+              overshootLeft={false}
+            >
+              <MessageBubble
+                msg={item}
+                isOwn={item.senderId === deviceId}
+                deviceId={deviceId}
+                onImagePress={openViewer}
+                onLongPress={openMenu}
+              />
+            </Swipeable>
           </>
         )}
         ListEmptyComponent={
@@ -437,6 +548,30 @@ export default function ChatScreen({ route, navigation }) {
         <View style={s.uploadBar}>
           <ActivityIndicator size="small" color={C.accent} />
           <Text style={s.uploadText}>Uploading…</Text>
+        </View>
+      )}
+
+      {/* Reply preview strip */}
+      {replyingTo && (
+        <View style={s.replyBar}>
+          <View style={s.replyBarAccent} />
+          <View style={s.replyBarBody}>
+            <Text style={s.replyBarSender}>
+              {replyingTo.senderId === deviceId ? 'You' : 'Them'}
+            </Text>
+            <Text style={s.replyBarText} numberOfLines={1}>
+              {mediaPreviewLabel(replyingTo)}
+            </Text>
+          </View>
+          <TouchableOpacity
+            onPress={cancelReply}
+            hitSlop={12}
+            style={s.replyBarClose}
+            accessibilityLabel="Cancel reply"
+            accessibilityRole="button"
+          >
+            <Text style={s.replyBarCloseText}>✕</Text>
+          </TouchableOpacity>
         </View>
       )}
 
@@ -558,6 +693,84 @@ export default function ChatScreen({ route, navigation }) {
           </View>
         </View>
       </Modal>
+
+      {/* Message long-press menu */}
+      <Modal
+        visible={!!menuMsg}
+        transparent
+        animationType="fade"
+        onRequestClose={closeMenu}
+        statusBarTranslucent
+      >
+        <View style={s.modalRoot}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={closeMenu} />
+          <View style={[s.sheet, { paddingBottom: Math.max(insets.bottom, 16) }]}>
+            <View style={s.sheetGroup}>
+              {menuMsg?.text && (
+                <>
+                  <TouchableOpacity
+                    onPress={copyMessage}
+                    style={s.sheetRow}
+                    activeOpacity={0.6}
+                    accessibilityRole="button"
+                  >
+                    <Text style={s.sheetRowText}>Copy</Text>
+                  </TouchableOpacity>
+                  <View style={s.sheetDivider} />
+                </>
+              )}
+              <TouchableOpacity
+                onPress={replyFromMenu}
+                style={s.sheetRow}
+                activeOpacity={0.6}
+                accessibilityRole="button"
+              >
+                <Text style={s.sheetRowText}>Reply</Text>
+              </TouchableOpacity>
+            </View>
+            <View style={[s.sheetGroup, s.sheetCancelGroup]}>
+              <TouchableOpacity
+                onPress={closeMenu}
+                style={s.sheetRow}
+                activeOpacity={0.6}
+                accessibilityRole="button"
+              >
+                <Text style={s.sheetRowTextCancel}>Cancel</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Full-screen image viewer */}
+      <Modal
+        visible={!!viewerUrl}
+        transparent
+        animationType="fade"
+        onRequestClose={closeViewer}
+        statusBarTranslucent
+      >
+        <View style={s.viewerRoot}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={closeViewer} />
+          {viewerUrl && (
+            <Image
+              source={{ uri: viewerUrl }}
+              style={s.viewerImage}
+              resizeMode="contain"
+              accessibilityLabel="Full screen image"
+            />
+          )}
+          <TouchableOpacity
+            onPress={closeViewer}
+            hitSlop={16}
+            style={[s.viewerClose, { top: insets.top + 12 }]}
+            accessibilityLabel="Close image"
+            accessibilityRole="button"
+          >
+            <Text style={s.viewerCloseText}>✕</Text>
+          </TouchableOpacity>
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -647,6 +860,26 @@ const s = StyleSheet.create({
   msgText: { fontSize: 16, lineHeight: 22 },
   ownText:   { color: '#000' },
   theirText: { color: C.textPrimary },
+  linkText:    { textDecorationLine: 'underline', color: C.accent },
+  linkTextOwn: { textDecorationLine: 'underline', color: '#000' },
+
+  quoteBlock: {
+    borderLeftWidth: 3,
+    borderLeftColor: C.accent,
+    paddingLeft: 8,
+    marginBottom: 6,
+  },
+  quoteSender: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: C.accent,
+  },
+  quoteSenderOwn: { color: 'rgba(0,0,0,0.55)' },
+  quoteText: {
+    fontSize: 13,
+    color: C.textSecondary,
+  },
+  quoteTextOwn: { color: 'rgba(0,0,0,0.5)' },
 
   bubbleMeta: {
     flexDirection: 'row',
@@ -681,6 +914,54 @@ const s = StyleSheet.create({
     backgroundColor: '#111',
   },
   uploadText: { color: C.textSecondary, fontSize: 13 },
+
+  swipeReplyAction: {
+    justifyContent: 'center',
+    alignItems: 'center',
+    width: 60,
+  },
+  swipeReplyIcon: { fontSize: 22, color: C.accent },
+
+  replyBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    backgroundColor: C.surface,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: C.border,
+  },
+  replyBarAccent: {
+    width: 3,
+    alignSelf: 'stretch',
+    backgroundColor: C.accent,
+    borderRadius: 2,
+    marginRight: 10,
+  },
+  replyBarBody: { flex: 1 },
+  replyBarSender: { color: C.accent, fontSize: 12, fontWeight: '700' },
+  replyBarText:   { color: C.textSecondary, fontSize: 13, marginTop: 1 },
+  replyBarClose:  { paddingHorizontal: 6, paddingVertical: 4 },
+  replyBarCloseText: { color: C.textSecondary, fontSize: 15 },
+
+  viewerRoot: {
+    flex: 1,
+    backgroundColor: '#000',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  viewerImage: { width: '100%', height: '100%' },
+  viewerClose: {
+    position: 'absolute',
+    right: 16,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  viewerCloseText: { color: '#fff', fontSize: 18 },
 
   inputBar: {
     flexDirection: 'row',

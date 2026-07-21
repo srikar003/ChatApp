@@ -52,6 +52,13 @@ export function subscribeToMessages(roomCode, onMessages) {
             mediaType: data.mediaType || null,
             mediaUrl:  data.mediaUrl  ? decryptMessage(data.mediaUrl,  roomCode) : null,
             mediaPath: data.mediaPath ? decryptMessage(data.mediaPath, roomCode) : null,
+            replyTo: data.replyToId
+              ? {
+                  id:     decryptMessage(data.replyToId, roomCode),
+                  text:   data.replyToText ? decryptMessage(data.replyToText, roomCode) : '',
+                  sender: data.replyToSender || null,
+                }
+              : null,
           };
         })
         .sort((a, b) => a.clientTimestamp - b.clientTimestamp);
@@ -61,7 +68,7 @@ export function subscribeToMessages(roomCode, onMessages) {
   );
 }
 
-export async function sendMessage(roomCode, text, senderId, mediaInfo) {
+export async function sendMessage(roomCode, text, senderId, mediaInfo, replyTo) {
   try {
     await addDoc(messagesRef(roomCode), {
       text:            text          ? encryptMessage(text,          roomCode) : null,
@@ -71,6 +78,9 @@ export async function sendMessage(roomCode, text, senderId, mediaInfo) {
       mediaType: mediaInfo?.type || null,
       mediaUrl:  mediaInfo?.url  ? encryptMessage(mediaInfo.url,  roomCode) : null,
       mediaPath: mediaInfo?.path ? encryptMessage(mediaInfo.path, roomCode) : null,
+      replyToId:     replyTo ? encryptMessage(replyTo.id, roomCode)   : null,
+      replyToText:   replyTo ? encryptMessage(replyTo.text, roomCode) : null,
+      replyToSender: replyTo ? replyTo.sender                          : null,
     });
   } catch (err) {
     console.error('[firebase] sendMessage error:', err);
