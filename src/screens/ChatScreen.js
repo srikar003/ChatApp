@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   View,
   Text,
@@ -42,6 +42,7 @@ import {
 } from '../utils/storage';
 import {
   subscribeToMessages,
+  fetchOlderMessages,
   sendMessage,
   uploadMedia,
 } from '../services/firebase';
@@ -324,6 +325,9 @@ export default function ChatScreen({ route, navigation }) {
   const insets = useSafeAreaInsets();
 
   const [messages, setMessages]     = useState([]);
+  const [olderMessages, setOlderMessages] = useState([]);
+  const [loadingOlder, setLoadingOlder]   = useState(false);
+  const [hasMoreOlder, setHasMoreOlder]   = useState(true);
   const [input, setInput]           = useState('');
   const [deviceId, setDeviceId]     = useState(null);
   const [clearedAt, setClearedAt]   = useState(0);
@@ -403,6 +407,9 @@ export default function ChatScreen({ route, navigation }) {
     getLastRead(roomCode).then(setLastReadAt);
     getNotifyEnabled().then(setNotifyEnabled);
     clearUnreadDot(); // opening the chat counts as having read it
+    // Reset history pagination for the (possibly new) room.
+    setOlderMessages([]);
+    setHasMoreOlder(true);
   }, [roomCode]);
 
   useEffect(() => {
@@ -540,8 +547,35 @@ export default function ChatScreen({ route, navigation }) {
     ]);
   }, [pickFromGallery, openCamera, isRecording, recSecs, startRecording, stopRecording]);
 
+  // Backfilled history (older) + the live-subscribed window (newest 100),
+  // deduped by id in case a page boundary ever overlaps.
+  const allMessages = useMemo(() => {
+    const byId = new Map();
+    for (const m of olderMessages) byId.set(m.id, m);
+    for (const m of messages) byId.set(m.id, m);
+    return [...byId.values()].sort((a, b) => a.clientTimestamp - b.clientTimestamp);
+  }, [olderMessages, messages]);
+
+  // Fetches the next page of history once the user scrolls up past what's
+  // already loaded. FlatList is inverted, so onEndReached fires at the
+  // visual top — exactly when older messages are needed.
+  const loadOlderMessages = useCallback(async () => {
+    if (loadingOlder || !hasMoreOlder || !allMessages.length) return;
+    setLoadingOlder(true);
+    try {
+      const oldest = allMessages[0].clientTimestamp;
+      const { messages: older, hasMore } = await fetchOlderMessages(roomCode, oldest);
+      if (older.length) setOlderMessages((prev) => [...older, ...prev]);
+      setHasMoreOlder(hasMore);
+    } catch {
+      // Leave hasMoreOlder as-is; scrolling up again will simply retry.
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [roomCode, allMessages, loadingOlder, hasMoreOlder]);
+
   // messages arrive oldest→newest; the list is inverted so we feed it reversed.
-  const visibleMessages = messages.filter((m) => m.clientTimestamp > clearedAt);
+  const visibleMessages = allMessages.filter((m) => m.clientTimestamp > clearedAt);
   // oldest message from the other person that arrived after our last visit
   const firstUnread = lastReadAt
     ? visibleMessages.find(
@@ -612,6 +646,15 @@ export default function ChatScreen({ route, navigation }) {
         inverted
         contentContainerStyle={s.list}
         keyboardShouldPersistTaps="handled"
+        onEndReached={loadOlderMessages}
+        onEndReachedThreshold={0.3}
+        ListFooterComponent={
+          loadingOlder ? (
+            <View style={s.historyLoading}>
+              <ActivityIndicator size="small" color={C.accent} />
+            </View>
+          ) : null
+        }
         renderItem={({ item }) => (
           <>
             {item.id === firstUnreadId && (
@@ -936,6 +979,10 @@ const s = StyleSheet.create({
     fontSize: 14,
     textAlign: 'center',
     marginTop: 60,
+  },
+  historyLoading: {
+    paddingVertical: 16,
+    alignItems: 'center',
   },
 
   bubble: {

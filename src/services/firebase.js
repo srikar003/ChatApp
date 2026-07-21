@@ -11,6 +11,8 @@ import {
   serverTimestamp,
   orderBy,
   limitToLast,
+  endBefore,
+  getDocs,
 } from 'firebase/firestore';
 import {
   getStorage,
@@ -32,40 +34,63 @@ function messagesRef(roomCode) {
 
 // ─── Firestore ────────────────────────────────────────────────────────────────
 
+const PAGE_SIZE = 50;
+
+function mapMessageDoc(d, roomCode) {
+  const data = d.data();
+  return {
+    id:              d.id,
+    senderId:        data.senderId,
+    clientTimestamp: data.clientTimestamp || 0,
+    text:      data.text      ? decryptMessage(data.text,      roomCode) : null,
+    mediaType: data.mediaType || null,
+    mediaUrl:  data.mediaUrl  ? decryptMessage(data.mediaUrl,  roomCode) : null,
+    mediaPath: data.mediaPath ? decryptMessage(data.mediaPath, roomCode) : null,
+    replyTo: data.replyToId
+      ? {
+          id:     decryptMessage(data.replyToId, roomCode),
+          text:   data.replyToText ? decryptMessage(data.replyToText, roomCode) : '',
+          sender: data.replyToSender || null,
+        }
+      : null,
+  };
+}
+
 export function subscribeToMessages(roomCode, onMessages) {
   // orderBy + limitToLast(100) deterministically keeps the newest 100 docs.
   // A bare limit(100) with no orderBy can return an arbitrary 100 (effectively
   // sorted by random doc ID), silently dropping fresh messages once a room
-  // passes 100 docs. Single-field orderBy needs no composite index.
+  // passes 100 docs. Single-field orderBy needs no composite index. Anything
+  // older than this live window is backfilled on demand by fetchOlderMessages.
   const q = query(messagesRef(roomCode), orderBy('clientTimestamp', 'asc'), limitToLast(100));
   return onSnapshot(
     q,
     (snapshot) => {
       const msgs = snapshot.docs
-        .map((d) => {
-          const data = d.data();
-          return {
-            id:              d.id,
-            senderId:        data.senderId,
-            clientTimestamp: data.clientTimestamp || 0,
-            text:      data.text      ? decryptMessage(data.text,      roomCode) : null,
-            mediaType: data.mediaType || null,
-            mediaUrl:  data.mediaUrl  ? decryptMessage(data.mediaUrl,  roomCode) : null,
-            mediaPath: data.mediaPath ? decryptMessage(data.mediaPath, roomCode) : null,
-            replyTo: data.replyToId
-              ? {
-                  id:     decryptMessage(data.replyToId, roomCode),
-                  text:   data.replyToText ? decryptMessage(data.replyToText, roomCode) : '',
-                  sender: data.replyToSender || null,
-                }
-              : null,
-          };
-        })
+        .map((d) => mapMessageDoc(d, roomCode))
         .sort((a, b) => a.clientTimestamp - b.clientTimestamp);
       onMessages(msgs);
     },
     (err) => console.error('[firebase] onSnapshot error:', err),
   );
+}
+
+// One-time fetch of the page of messages immediately older than
+// `beforeTimestamp`, for backfilling history as the user scrolls up past the
+// live-subscribed window. Returns fewer than PAGE_SIZE messages once the
+// start of the room's history has been reached.
+export async function fetchOlderMessages(roomCode, beforeTimestamp, pageSize = PAGE_SIZE) {
+  const q = query(
+    messagesRef(roomCode),
+    orderBy('clientTimestamp', 'asc'),
+    endBefore(beforeTimestamp),
+    limitToLast(pageSize),
+  );
+  const snapshot = await getDocs(q);
+  const messages = snapshot.docs
+    .map((d) => mapMessageDoc(d, roomCode))
+    .sort((a, b) => a.clientTimestamp - b.clientTimestamp);
+  return { messages, hasMore: messages.length === pageSize };
 }
 
 export async function sendMessage(roomCode, text, senderId, mediaInfo, replyTo) {
@@ -96,7 +121,6 @@ export async function deleteMessage(roomCode, messageId, mediaPath) {
 
 // Delete every message in a room (utility; not called automatically anymore).
 export async function deleteAllMessages(roomCode) {
-  const { getDocs } = await import('firebase/firestore');
   const snap = await getDocs(messagesRef(roomCode));
   await Promise.all(
     snap.docs.map((d) => {
