@@ -9,7 +9,8 @@ import {
   query,
   onSnapshot,
   serverTimestamp,
-  limit,
+  orderBy,
+  limitToLast,
 } from 'firebase/firestore';
 import {
   getStorage,
@@ -32,8 +33,11 @@ function messagesRef(roomCode) {
 // ─── Firestore ────────────────────────────────────────────────────────────────
 
 export function subscribeToMessages(roomCode, onMessages) {
-  // No orderBy — avoids Firestore index requirement; sort client-side instead
-  const q = query(messagesRef(roomCode), limit(100));
+  // orderBy + limitToLast(100) deterministically keeps the newest 100 docs.
+  // A bare limit(100) with no orderBy can return an arbitrary 100 (effectively
+  // sorted by random doc ID), silently dropping fresh messages once a room
+  // passes 100 docs. Single-field orderBy needs no composite index.
+  const q = query(messagesRef(roomCode), orderBy('clientTimestamp', 'asc'), limitToLast(100));
   return onSnapshot(
     q,
     (snapshot) => {

@@ -158,6 +158,7 @@ export default function ChatScreen({ route, navigation }) {
   const [deviceId, setDeviceId]     = useState(null);
   const [clearedAt, setClearedAt]   = useState(0);
   const [isUploading, setUploading] = useState(false);
+  const [isSending, setSending]     = useState(false);
   const [isRecording, setRecording] = useState(false);
   const [recSecs, setRecSecs]       = useState(0);
   const [optionsVisible, setOptionsVisible]           = useState(false);
@@ -248,16 +249,18 @@ export default function ChatScreen({ route, navigation }) {
 
   const handleSend = useCallback(async () => {
     const text = input.trim();
-    if (!text || !deviceId) return;
+    if (!text || !deviceId || isSending) return;
     setInput('');
+    setSending(true);
     try {
       await sendMessage(roomCode, text, deviceId);
-      Vibration.vibrate(30);
     } catch {
       setInput(text); // restore unsent text
       Alert.alert('Send failed', 'Message not delivered. Please try again.');
+    } finally {
+      setSending(false);
     }
-  }, [input, roomCode, deviceId]);
+  }, [input, roomCode, deviceId, isSending]);
 
   const sendMedia = useCallback(async (uri, mimeType, mediaType) => {
     if (!deviceId) return;
@@ -412,7 +415,6 @@ export default function ChatScreen({ route, navigation }) {
         inverted
         contentContainerStyle={s.list}
         keyboardShouldPersistTaps="handled"
-        removeClippedSubviews
         renderItem={({ item }) => (
           <>
             {item.id === firstUnreadId && (
@@ -463,12 +465,14 @@ export default function ChatScreen({ route, navigation }) {
         />
         <TouchableOpacity
           onPress={handleSend}
-          disabled={!input.trim()}
-          style={[s.sendBtn, !input.trim() && s.sendBtnDisabled]}
+          disabled={!input.trim() || isSending}
+          style={[s.sendBtn, (!input.trim() || isSending) && s.sendBtnDisabled]}
           accessibilityLabel="Send message"
           accessibilityRole="button"
         >
-          <Text style={s.sendArrow}>↑</Text>
+          {isSending
+            ? <ActivityIndicator size="small" color={C.accent} />
+            : <Text style={s.sendArrow}>↑</Text>}
         </TouchableOpacity>
       </View>
 

@@ -4,6 +4,7 @@ android/app/build/
 android/build/
 android/app/debug.keystore
 android/app/release.keystore
+android/local.properties
 *.jks
 
 # Firebase — credentials, never commit
